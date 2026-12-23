@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""AI phone assistant for Termux: chat, write, translate and control the phone"""
+import json
+import os
+import subprocess
+import urllib.request
+
+URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+KEY = os.environ.get("GEMINI_API_KEY")
+MODEL = os.environ.get("AI_MODEL", "gemini-3.8-flash")
+
+SYSTEM = """You are a phone assistant running in Termux. Reply in the user's language.
+You can chat, write, translate and code.
+To control the phone, answer with ONLY one JSON object: {"action": name, "value": v}
+Actions: torch ("on"/"off"), volume (0-15, music), brightness (0-255),
+battery (null), vibrate (milliseconds), speak (text), toast (text),
+open_url (http/https link), wifi ("on"/"off")."""
+
+
+def command(action, v):
+    """Only commands in this list are allowed"""
+    if action == "torch" and v in ("on", "off"):
+        return ["termux-torch", v]
+    if action == "wifi" and v in ("on", "off"):
+        return ["termux-wifi-enable", "true" if v == "on" else "false"]
+    if action == "volume":
+        return ["termux-volume", "music", str(max(0, min(15, int(v))))]
+    if action == "brightness":
+        return ["termux-brightness", str(max(0, min(255, int(v))))]
+    if action == "battery":
+        return ["termux-battery-status"]
+    if action == "vibrate":
+        return ["termux-vibrate", "-d", str(max(0, min(5000, int(v))))]
+    if action == "speak":
+        return ["termux-tts-speak", "--", str(v)]
+    if action == "toast":
+        return ["termux-toast", "--", str(v)]
+    if action == "open_url" and str(v).startswith(("http://", "https://")):
+        return ["termux-open-url", str(v)]
+    return None
+
+
+def ask(history):
+    body = json.dumps({
+        "model": MODEL,
+        "messages": [{"role": "system", "content": SYSTEM}] + history[-12:],
+    }).encode()
+    req = urllib.request.Request(URL, body, {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + KEY,
+    })
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)["choices"][0]["message"]["content"].strip()
+
+
+def handle(reply):
+    text = reply.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    try:
+        data = json.loads(text)
+        cmd = command(data["action"], data.get("value"))
+    except (ValueError, KeyError, TypeError):
+        print("AI:", reply)
+        return
+    if not cmd:
+        print("AI: That command is not allowed")
+        return
+    print("Will run:", " ".join(cmd))
+    if input("Allow? (y/n): ").strip().lower() != "y":
+        return
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        print(out.stdout or out.stderr or "Done ✅")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("Failed:", e)
+
+
+def listen():
+    """Record one spoken command with Termux:API"""
+    try:
+        out = subprocess.run(["termux-speech-to-text"], capture_output=True, text=True, timeout=60)
+        return out.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("Voice failed:", e)
+        return ""
+
+
+def main():
+    if not KEY:
+        raise SystemExit("Set GEMINI_API_KEY first")
+    history = []
+    print("AI is ready (type, or press Enter to speak; type exit to quit)")
+    while True:
+        msg = input("\nYou: ").strip()
+        if msg.lower() == "exit":
+            break
+        if not msg:
+            print("Listening...")
+            msg = listen()
+            if not msg:
+                continue
+            print("Heard:", msg)
+        history.append({"role": "user", "content": msg})
+        try:
+            reply = ask(history)
+        except Exception as e:
+            print("Error:", e)
+            history.pop()
+            continue
+        history.append({"role": "assistant", "content": reply})
+        handle(reply)
+
+
+if __name__ == "__main__":
+    main()
+    
